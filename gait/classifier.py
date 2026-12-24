@@ -117,7 +117,8 @@ def protocol_validation(rows, protocol, train_people, participant_col, features,
 
 
 def train(csv_path, features, participant_col, label_col, healthy, affected, model_path, *,
-          excluded=(), protocol_col="protocol", train_protocol=None, test_protocol=None):
+          excluded=(), protocol_col="protocol", train_protocol=None, test_protocol=None,
+          include_fold_details=False):
     train_protocol = train_protocol.strip() if train_protocol is not None else None
     test_protocol = test_protocol.strip() if test_protocol is not None else None
     if train_protocol == "" or test_protocol == "":
@@ -158,14 +159,15 @@ def train(csv_path, features, participant_col, label_col, healthy, affected, mod
 
     folds = min(5, minority_count)
     validation = StratifiedKFold(n_splits=folds, shuffle=True, random_state=42)
+    splits = list(validation.split(matrix, target))
     estimator = make_pipeline(
         SimpleImputer(strategy="median", keep_empty_features=True),
         StandardScaler(),
         LogisticRegression(class_weight="balanced", max_iter=1000),
     )
-    scores = cross_val_predict(estimator, matrix, target, cv=validation, method="predict_proba")[:, 1]
+    scores = cross_val_predict(estimator, matrix, target, cv=splits, method="predict_proba")[:, 1]
     baseline = DummyClassifier(strategy="most_frequent")
-    majority = cross_val_predict(baseline, matrix, target, cv=validation)
+    majority = cross_val_predict(baseline, matrix, target, cv=splits)
     report = {
         "input_rows": len(rows), "participants": len(people),
         "class_counts": counts, "excluded_label_rows": len(rows) - len(included),
@@ -173,6 +175,20 @@ def train(csv_path, features, participant_col, label_col, healthy, affected, mod
         "participants_with_feature": dict(zip(features, (~np.isnan(matrix)).sum(axis=0).tolist())),
         "logistic_regression": score_performance(target, scores), "majority_baseline": performance(target, majority),
     }
+    if include_fold_details:
+        report["fold_details"] = [
+            {
+                "fold": fold,
+                "training_participants": [people[i] for i in train_indices],
+                "test_predictions": [
+                    {"participant_id": people[i], "expected": int(target[i]),
+                     "predicted": int(scores[i] > 0.5), "score": float(scores[i])}
+                    for i in test_indices
+                ],
+                "performance": score_performance(target[test_indices], scores[test_indices]),
+            }
+            for fold, (train_indices, test_indices) in enumerate(splits, 1)
+        ]
     estimator.fit(matrix, target)
     if train_protocol is not None:
         report["train_protocol"] = train_protocol

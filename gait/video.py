@@ -151,9 +151,14 @@ def summarize(intervals, left_angles, right_angles):
     return {name: round(float(value), 4) if value is not None else None for name, value in features.items()}
 
 
-def read_video(video, options, segments, backend):
+def read_video(video, options, segments, backend, preview_track=None, detailed=False):
     import cv2
     import mediapipe as mp
+
+    if preview_track is not None:
+        from .preview import image_landmarks
+    if detailed:
+        from .kinematics import angle_samples, collect_points, foot_phases, summarize_kinematics
 
     capture = cv2.VideoCapture(str(video), backend)
     try:
@@ -165,10 +170,11 @@ def read_video(video, options, segments, backend):
         frames = [(math.ceil(start * fps), math.ceil(end * fps)) for start, end in segments]
         declared_frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
         intervals, left_angles, right_angles, reports = [], [], [], []
+        segment_angles, contact_events = [], []
         frame_index = 0
         early_decode_end = False
         for (start, end), segment in zip(frames, segments):
-            poses = []
+            poses, points = [], []
             with mp.tasks.vision.PoseLandmarker.create_from_options(options) as landmarker:
                 while frame_index < end:
                     ok, frame = capture.read()
@@ -179,6 +185,11 @@ def read_video(video, options, segments, backend):
                         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                         result = landmarker.detect_for_video(image, round(frame_index * 1000 / fps))
                         poses.append(lower_body_pose(result))
+                        if detailed:
+                            points.append(collect_points(result))
+                            aspect = frame.shape[1] / frame.shape[0]
+                        if preview_track is not None:
+                            preview_track[frame_index] = image_landmarks(result)
                     frame_index += 1
             times, left, right, report = analyze_segment(poses, start, fps, segment)
             if frame_index < end:
@@ -188,15 +199,22 @@ def read_video(video, options, segments, backend):
                 intervals.extend(times)
                 left_angles.extend(left)
                 right_angles.extend(right)
+                if detailed and times:
+                    samples = np.asarray(points)
+                    segment_angles.append(angle_samples(samples))
+                    contact_events.extend(foot_phases(samples, fps, aspect, start))
             reports.append(report)
         result = {"fps": fps, "decoder": capture.getBackendName(),
                   "features": summarize(intervals, left_angles, right_angles), "segments": reports}
+        if detailed:
+            samples = np.concatenate(segment_angles) if segment_angles else np.empty((0, 2, 3))
+            result["kinematics"] = summarize_kinematics(samples, contact_events)
         return result, early_decode_end
     finally:
         capture.release()
 
 
-def extract_video(video, pose_model, segments):
+def extract_video(video, pose_model, segments, *, preview_path=None, detailed=True):
     import cv2
     import mediapipe as mp
 
@@ -208,14 +226,21 @@ def extract_video(video, pose_model, segments):
         base_options=mp.tasks.BaseOptions(model_asset_buffer=Path(pose_model).read_bytes()),
         running_mode=mp.tasks.vision.RunningMode.VIDEO,
     )
-    result, early_end = read_video(video, options, segments, cv2.CAP_ANY)
+    track = {} if preview_path is not None else None
+    backend = cv2.CAP_ANY
+    result, early_end = read_video(video, options, segments, backend, track, detailed)
     if result is None:
         raise ValueError(f"Could not open video: {video}")
     if early_end and sys.platform == "win32" and result["decoder"] == "FFMPEG":
         # Some MP4 files stop decoding early in FFmpeg but read fully in Media Foundation.
-        alternative, _ = read_video(video, options, segments, cv2.CAP_MSMF)
+        alternative_track = {} if preview_path is not None else None
+        alternative, _ = read_video(video, options, segments, cv2.CAP_MSMF, alternative_track, detailed)
         if alternative and sum(item["frames"] for item in alternative["segments"]) > sum(
             item["frames"] for item in result["segments"]
         ):
-            return alternative
+            result, track, backend = alternative, alternative_track, cv2.CAP_MSMF
+    if preview_path is not None:
+        from .preview import write_comparison
+
+        write_comparison(video, preview_path, backend, result["fps"], track)
     return result
