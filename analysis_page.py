@@ -6,6 +6,7 @@ import streamlit as st
 
 from gait.data5_prediction import classify_report
 from gait.feature_view import show_features
+from gait.intake import segments_from_scan
 from gait.player import show_video
 from gait.video import extract_video, parse_segments
 
@@ -17,11 +18,7 @@ def auto_segments(source, model):
     from gait.dataset_audit import audit_video
 
     scan = audit_video({"video": source.name, "record_id": "upload"}, source.parent, model)
-    duration = scan.get("duration_s", 0)
-    segments = [(start, stop) for row in scan.get("segments", [])
-                if row["status"] == "ok"
-                for start, stop in [(row["start_s"] + 0.25, min(duration, row["end_s"]) - 0.25)]
-                if stop - start >= 1.0]
+    segments = [tuple(pair) for pair in segments_from_scan(scan)]
     if not segments:
         raise ValueError("Не нашлось пригодных проходов. Укажите интервалы прямой ходьбы.")
     return segments

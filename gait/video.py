@@ -3,18 +3,24 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
-from scipy.signal import find_peaks
+from scipy.signal import butter, filtfilt, find_peaks
+from scipy.stats import t as student_t
 
 
 VIDEO_FEATURES = (
     "cadence_spm",
-    "step_time_asymmetry_pct",
-    "left_knee_rom_deg",
-    "right_knee_rom_deg",
+    "step_asymmetry_pct",
+    "left_knee_range_deg",
+    "right_knee_range_deg",
 )
-EXTRA_FEATURES = ("median_step_time_s",)
+EXTRA_FEATURES = ("median_step_time_s", "step_asymmetry_signed_pct", "step_asymmetry_margin_pct")
 LOWER_BODY = (23, 24, 25, 26, 27, 28)
+# Left and right alternate: shoulders, hips, knees, ankles, heels, toes.
+POINTS = (11, 12, *LOWER_BODY, 29, 30, 31, 32)
+LEFT_HIP, RIGHT_HIP, LEFT_KNEE, LEFT_ANKLE = 2, 3, 4, 6
+LEFT_HEEL, RIGHT_HEEL, LEFT_TOE, RIGHT_TOE = 8, 9, 10, 11
+CUTOFF_HZ = 6
+SIDE_VIEW_DEG = 60
 
 
 def parse_segments(values):
@@ -30,45 +36,82 @@ def parse_segments(values):
     return segments
 
 
-def lower_body_pose(result):
+def lower_body_pose(result, aspect):
+    """Image and world coordinates per point, or NaN when hips, knees or ankles are not visible."""
     if not result.pose_landmarks or not result.pose_world_landmarks:
-        return np.full((6, 3), np.nan)
+        return np.full((len(POINTS), 5), np.nan)
     image_pose = result.pose_landmarks[0]
     if any(
         not (point.visibility >= 0.5 and point.presence >= 0.5
              and 0 <= point.x <= 1 and 0 <= point.y <= 1)
         for point in (image_pose[index] for index in LOWER_BODY)
     ):
-        return np.full((6, 3), np.nan)
+        return np.full((len(POINTS), 5), np.nan)
     world_pose = result.pose_world_landmarks[0]
-    return np.array([(world_pose[i].x, world_pose[i].y, world_pose[i].z) for i in LOWER_BODY])
+    return np.array([(image_pose[i].x * aspect, image_pose[i].y,
+                      world_pose[i].x, world_pose[i].y, world_pose[i].z) for i in POINTS])
 
 
-def knee_flexion(hip, knee, ankle):
-    thigh = hip - knee
-    shin = ankle - knee
-    angle = np.arctan2(np.linalg.norm(np.cross(thigh, shin), axis=1), (thigh * shin).sum(axis=1))
-    flexion = 180.0 - np.degrees(angle)
-    flexion[(np.linalg.norm(thigh, axis=1) < 1e-6) | (np.linalg.norm(shin, axis=1) < 1e-6)] = np.nan
-    return flexion
+def low_pass(values, fps):
+    b, a = butter(2, min(CUTOFF_HZ, 0.4 * fps) / (fps / 2))
+    return filtfilt(b, a, values, axis=0, padlen=min(len(values) - 1, 15))
 
 
-def alternating_events(signal, fps, prominence):
+def sagittal_view(coordinates):
+    """Project onto the walking direction (x forward, y down) and describe the camera view."""
+    image, world = coordinates[..., :2], coordinates[..., 2:]
+    hip_axis = np.median((world[:, LEFT_HIP] - world[:, RIGHT_HIP])[:, [0, 2]], axis=0)
+    norm = np.linalg.norm(hip_axis)
+    if norm < 1e-6:
+        return None
+    # 90 degrees means that the camera looks at the person from the side.
+    angle = float(np.degrees(np.arctan2(abs(hip_axis[1]), abs(hip_axis[0]))))
+    near = "left" if hip_axis[1] < 0 else "right"
+    if angle >= SIDE_VIEW_DEG:
+        plane = image.copy()
+    else:
+        forward = np.array([hip_axis[1], -hip_axis[0]]) / norm
+        plane = np.stack((world[..., [0, 2]] @ forward, world[..., 1]), axis=-1)
+    feet = plane[:, [LEFT_TOE, RIGHT_TOE], 0] - plane[:, [LEFT_HEEL, RIGHT_HEEL], 0]
+    if np.median(feet.sum(axis=1)) < 0:
+        plane[..., 0] *= -1
+    return plane, near, angle
+
+
+def joint_angles(plane):
+    """Signed sagittal angles in degrees. Shape is frames x (left, right) x (hip, knee, ankle)."""
+    sides = []
+    for offset in (0, 1):
+        shoulder, hip, knee, ankle, heel, toe = (plane[:, index + offset] for index in range(0, 12, 2))
+        trunk = np.arctan2((shoulder - hip)[:, 0], (hip - shoulder)[:, 1])
+        thigh = np.arctan2((knee - hip)[:, 0], (knee - hip)[:, 1])
+        shank = np.arctan2((ankle - knee)[:, 0], (ankle - knee)[:, 1])
+        foot = np.arctan2((heel - toe)[:, 1], (toe - heel)[:, 0])
+        sides.append(np.stack((thigh + trunk, thigh - shank, foot - shank), axis=-1))
+    return (np.degrees(np.stack(sides, axis=1)) + 180) % 360 - 180
+
+
+def heel_contacts(plane, fps):
+    """Foot contact is the most forward heel position relative to the pelvis (Zeni et al., 2008)."""
+    pelvis = plane[:, [LEFT_HIP, RIGHT_HIP], 0].mean(axis=1)
+    leg = np.median(np.linalg.norm(plane[:, LEFT_HIP] - plane[:, LEFT_KNEE], axis=1)
+                    + np.linalg.norm(plane[:, LEFT_KNEE] - plane[:, LEFT_ANKLE], axis=1))
+    if leg < 1e-6:
+        return []
     events = []
-    for sign in (1, -1):
-        indices, props = find_peaks(sign * signal, distance=max(1, round(0.35 * fps)), prominence=prominence)
-        events.extend(zip(indices, [sign] * len(indices), props["prominences"]))
-    alternating = []
-    for event in sorted(events):
-        if not alternating or event[1] != alternating[-1][1]:
-            alternating.append(event)
-        elif event[2] > alternating[-1][2]:
-            alternating[-1] = event
-    return alternating
+    for side, heel in (("left", LEFT_HEEL), ("right", RIGHT_HEEL)):
+        reach = (plane[:, heel, 0] - pelvis) / leg
+        peaks, _ = find_peaks(reach, distance=max(1, round(0.6 * fps)), prominence=0.2)
+        for peak in peaks:
+            before, top, after = reach[peak - 1:peak + 2]
+            curvature = before - 2 * top + after
+            shift = 0.5 * (before - after) / curvature if curvature < 0 else 0.0
+            events.append((peak + shift, side))
+    return sorted(events)
 
 
 def analyze_segment(poses, first_frame, fps, segment):
-    poses = np.asarray(poses, dtype=float).reshape(-1, 6, 3)
+    poses = np.asarray(poses, dtype=float).reshape(-1, len(POINTS), 5)
     valid = np.isfinite(poses).all(axis=(1, 2))
     indices = np.flatnonzero(valid)
     report = {
@@ -78,76 +121,102 @@ def analyze_segment(poses, first_frame, fps, segment):
     }
     if len(indices) < fps or len(indices) < 0.6 * len(poses):
         report["status"] = "insufficient_pose"
-        return [], [], [], report
+        return [], [], report
 
     # Interpolate only short gaps. Never measure a step across a longer gap.
     runs = np.split(indices, np.flatnonzero(np.diff(indices) > round(0.2 * fps) + 1) + 1)
-    intervals, left_angles, right_angles = [], [], []
+    steps, angles = [], []
     for run in runs:
         frames = np.arange(run[0], run[-1] + 1)
         if len(frames) < fps:
             continue
-        coordinates = poses[run].reshape(-1, 18)
+        coordinates = poses[run].reshape(len(run), -1)
         filled = np.column_stack([np.interp(frames, run, column) for column in coordinates.T])
-        smoothed = gaussian_filter1d(filled, sigma=0.06 * fps, axis=0).reshape(-1, 6, 3)
-        lh, rh, lk, rk, la, ra = smoothed.transpose(1, 0, 2)
-        # Estimate the forward axis perpendicular to the hip line in the camera's X/Z plane.
-        hip_axis = np.median((lh - rh)[:, [0, 2]], axis=0)
-        norm = np.linalg.norm(hip_axis)
-        if norm < 1e-6:
+        view = sagittal_view(low_pass(filled, fps).reshape(-1, len(POINTS), 5))
+        if view is None:
             continue
-        forward = hip_axis[::-1] * [-1, 1] / norm
-        signal = (la - ra)[:, [0, 2]] @ forward
-        leg_length = np.median(np.linalg.norm(lh - lk, axis=1) + np.linalg.norm(lk - la, axis=1))
-        if leg_length < 1e-6:
-            continue
-        events = alternating_events(signal, fps, 0.08 * leg_length)
-        accepted = []
-        for previous, current in zip(events, events[1:]):
-            seconds = (current[0] - previous[0]) / fps
-            if 0.2 <= seconds <= 2.5:
-                accepted.append((previous[0], current[0], current[1], seconds))
+        plane, near, view_angle = view
+        events = heel_contacts(plane, fps)
+        # Two contacts of the same foot in a row mean a missed step, so no interval is measured there.
+        accepted = [
+            {"side": current[1], "near": near, "seconds": (current[0] - previous[0]) / fps}
+            for previous, current in zip(events, events[1:])
+            if current[1] != previous[1] and 0.2 <= (current[0] - previous[0]) / fps <= 2.5
+        ]
         if len(accepted) < 2:
             continue
-        intervals.extend((sign, seconds) for _, _, sign, seconds in accepted)
-        event_indices = {index for start, end, _, _ in accepted for index in (start, end)}
+        steps.extend(accepted)
         report["events"].extend(
-            {"time_s": round(float((frames[index] + first_frame) / fps), 3), "extremum": sign}
-            for index, sign, _ in events if index in event_indices
+            {"time_s": round(float((frames[0] + position + first_frame) / fps), 3), "side": side}
+            for position, side in events
         )
-        # Only use parts of the recording with a usable sequence of steps.
-        use = np.zeros(len(frames), dtype=bool)
-        for start, end, _, _ in accepted:
-            use[start:end + 1] = True
-        left_angles.extend(knee_flexion(lh[use], lk[use], la[use]))
-        right_angles.extend(knee_flexion(rh[use], rk[use], ra[use]))
-    report["step_intervals"] = len(intervals)
-    report["status"] = "ok" if intervals else "insufficient_steps"
-    return intervals, left_angles, right_angles, report
+        report["near_side"], report["view_deg"] = near, round(view_angle)
+        low, high = np.percentile(joint_angles(plane), [5, 95], axis=0)
+        angles.append({"near": near, "side_view": view_angle >= SIDE_VIEW_DEG, "frames": len(frames),
+                       "low": low, "high": high})
+    report["step_intervals"] = len(steps)
+    report["status"] = "ok" if steps else "insufficient_steps"
+    return steps, angles, report
 
 
-def knee_range(angles):
-    valid = np.asarray(angles)[np.isfinite(angles)]
-    if not len(valid):
+def by_direction(rows):
+    """Group passes by the leg nearer to the camera."""
+    groups = [[row for row in rows if row["near"] == near] for near in ("left", "right")]
+    return [group for group in groups if group]
+
+
+def combine_angles(angles):
+    """Give both walking directions equal weight, because the nearer leg looks more mobile."""
+    side_view = [row for row in angles if row["side_view"]]
+    chosen = side_view or angles
+    if not chosen:
         return None
-    low, high = np.percentile(valid, [5, 95])
-    return float(high - low)
+    groups = by_direction(chosen)
+    low, high = (np.mean([np.median([row[key] for row in group], axis=0) for group in groups], axis=0)
+                 for key in ("low", "high"))
+    return {"method": "side_view_2d" if side_view else "model_3d", "directions": len(groups),
+            "frames": sum(row["frames"] for row in chosen), "low": low, "high": high}
 
 
-def summarize(intervals, left_angles, right_angles):
+def step_asymmetry(steps):
+    """Signed left minus right step time in percent and its 95% margin."""
+    def cells(rows):
+        return [[row["seconds"] for row in rows if row["side"] == side] for side in ("left", "right")]
+
+    groups = [cells(rows) for rows in by_direction(steps)]
+    if any(len(times) < 2 for group in groups for times in group):
+        groups = [cells(steps)]
+        if any(len(times) < 2 for times in groups[0]):
+            return None, None
+    difference = np.mean([np.mean(left) - np.mean(right) for left, right in groups])
+    average = np.mean([np.mean(times) for group in groups for times in group])
+    residuals = np.concatenate([np.asarray(times) - np.mean(times) for group in groups for times in group])
+    freedom = len(residuals) - 2 * len(groups)
+    variance = (residuals ** 2).sum() / freedom
+    error = np.sqrt(variance * sum(1 / len(times) for group in groups for times in group)) / len(groups)
+    return 100 * difference / average, 100 * student_t.ppf(0.975, freedom) * error / average
+
+
+def summarize(steps, angles):
     features = dict.fromkeys(VIDEO_FEATURES + EXTRA_FEATURES)
-    if not intervals:
+    if not steps:
         return features
-    durations = [seconds for _, seconds in intervals]
+    typical = {side: np.median([row["seconds"] for row in steps if row["side"] == side] or [np.nan])
+               for side in ("left", "right")}
+    # A step far from the usual one for the same leg is a missed or false contact.
+    steps = [row for row in steps if 0.6 <= row["seconds"] / typical[row["side"]] <= 1.6]
+    durations = [row["seconds"] for row in steps]
     features["cadence_spm"] = 60.0 / np.mean(durations)
     features["median_step_time_s"] = np.median(durations)
-    peaks = [seconds for sign, seconds in intervals if sign == 1]
-    troughs = [seconds for sign, seconds in intervals if sign == -1]
-    if len(peaks) >= 2 and len(troughs) >= 2:
-        medians = [np.median(peaks), np.median(troughs)]
-        features["step_time_asymmetry_pct"] = 100.0 * abs(medians[0] - medians[1]) / np.mean(medians)
-    features["left_knee_rom_deg"] = knee_range(left_angles)
-    features["right_knee_rom_deg"] = knee_range(right_angles)
+    signed, margin = step_asymmetry(steps)
+    if signed is not None:
+        features["step_asymmetry_pct"] = abs(signed)
+        features["step_asymmetry_signed_pct"] = signed
+        features["step_asymmetry_margin_pct"] = margin
+    combined = combine_angles(angles)
+    if combined and combined["method"] == "side_view_2d":
+        knee = (combined["high"] - combined["low"])[:, 1]
+        features["left_knee_range_deg"], features["right_knee_range_deg"] = knee
     return {name: round(float(value), 4) if value is not None else None for name, value in features.items()}
 
 
@@ -158,7 +227,7 @@ def read_video(video, options, segments, backend, preview_track=None, detailed=F
     if preview_track is not None:
         from .preview import image_landmarks
     if detailed:
-        from .kinematics import angle_samples, collect_points, foot_phases, summarize_kinematics
+        from .kinematics import collect_points, foot_phases, summarize_kinematics
 
     capture = cv2.VideoCapture(str(video), backend)
     try:
@@ -169,8 +238,7 @@ def read_video(video, options, segments, backend, preview_track=None, detailed=F
             raise ValueError("Video must have a known frame rate between 10 and 240 fps.")
         frames = [(math.ceil(start * fps), math.ceil(end * fps)) for start, end in segments]
         declared_frames = capture.get(cv2.CAP_PROP_FRAME_COUNT)
-        intervals, left_angles, right_angles, reports = [], [], [], []
-        segment_angles, contact_events = [], []
+        steps, angles, reports, contact_events = [], [], [], []
         frame_index = 0
         early_decode_end = False
         for (start, end), segment in zip(frames, segments):
@@ -184,31 +252,27 @@ def read_video(video, options, segments, backend, preview_track=None, detailed=F
                         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                         result = landmarker.detect_for_video(image, round(frame_index * 1000 / fps))
-                        poses.append(lower_body_pose(result))
+                        aspect = frame.shape[1] / frame.shape[0]
+                        poses.append(lower_body_pose(result, aspect))
                         if detailed:
                             points.append(collect_points(result))
-                            aspect = frame.shape[1] / frame.shape[0]
                         if preview_track is not None:
                             preview_track[frame_index] = image_landmarks(result)
                     frame_index += 1
-            times, left, right, report = analyze_segment(poses, start, fps, segment)
+            segment_steps, segment_angles, report = analyze_segment(poses, start, fps, segment)
             if frame_index < end:
                 report["status"] = "incomplete_segment"
                 early_decode_end |= declared_frames > frame_index + 1
             else:
-                intervals.extend(times)
-                left_angles.extend(left)
-                right_angles.extend(right)
-                if detailed and times:
-                    samples = np.asarray(points)
-                    segment_angles.append(angle_samples(samples))
-                    contact_events.extend(foot_phases(samples, fps, aspect, start))
+                steps.extend(segment_steps)
+                angles.extend(segment_angles)
+                if detailed and segment_steps:
+                    contact_events.extend(foot_phases(np.asarray(points), fps, aspect, start))
             reports.append(report)
         result = {"fps": fps, "decoder": capture.getBackendName(),
-                  "features": summarize(intervals, left_angles, right_angles), "segments": reports}
+                  "features": summarize(steps, angles), "segments": reports}
         if detailed:
-            samples = np.concatenate(segment_angles) if segment_angles else np.empty((0, 2, 3))
-            result["kinematics"] = summarize_kinematics(samples, contact_events)
+            result["kinematics"] = summarize_kinematics(combine_angles(angles), contact_events)
         return result, early_decode_end
     finally:
         capture.release()

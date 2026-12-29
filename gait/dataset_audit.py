@@ -108,7 +108,7 @@ def audit_video(record, root, model_path, preview_path=None):
                                      data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                     result = model.detect_for_video(image, round(1000 * index / fps))
                     positions.append(projected_position(result, width / height))
-                    poses.append(lower_body_pose(result))
+                    poses.append(lower_body_pose(result, width / height))
                     if preview_path is not None:
                         track[index] = image_landmarks(result)
                 index += 1
@@ -118,16 +118,15 @@ def audit_video(record, root, model_path, preview_path=None):
         report.update(status="no_usable_segments", scanned_frames=len(poses),
                       pose_coverage=round(float(np.isfinite(poses).all(axis=(1, 2)).mean()), 3),
                       decode_short=index + stride < frame_count, segments=[])
-        intervals, left_angles, right_angles = [], [], []
+        steps, angles = [], []
         for start, stop in candidate_runs(np.asarray(positions), scan_fps):
             times = (round(start / scan_fps, 3), round(stop / scan_fps, 3))
-            steps, left, right, detail = analyze_segment(poses[start:stop], start, scan_fps, times)
+            segment_steps, segment_angles, detail = analyze_segment(poses[start:stop], start, scan_fps, times)
             report["segments"].append(detail)
-            intervals.extend(steps)
-            left_angles.extend(left)
-            right_angles.extend(right)
-        report["features"] = summarize(intervals, left_angles, right_angles)
-        if intervals:
+            steps.extend(segment_steps)
+            angles.extend(segment_angles)
+        report["features"] = summarize(steps, angles)
+        if steps:
             report["status"] = "candidate_features"
         if preview_path is not None:
             backend = capture.get(cv2.CAP_PROP_BACKEND)

@@ -6,7 +6,7 @@ import streamlit as st
 from gait.feature_view import show_features
 from gait.measure_data5 import measure
 from gait.player import show_video
-from gait.video import parse_segments
+from gait.video import VIDEO_FEATURES, parse_segments
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,7 +81,8 @@ confirmed = review.get("segments", draft.get("segments", suggested))
 unusable = review.get("unusable", draft.get("unusable", False))
 measurement_path = MEASUREMENTS / f"{record_id}.json"
 measurement = json.loads(measurement_path.read_text(encoding="utf-8")) if measurement_path.is_file() else {}
-current_measurement = measurement.get("input_segments") == [list(pair) for pair in confirmed]
+current_measurement = (measurement.get("input_segments") == [list(pair) for pair in confirmed]
+                       and set(VIDEO_FEATURES) <= set(measurement.get("features", VIDEO_FEATURES)))
 if unusable or not confirmed:
     st.info("Признаки прямой ходьбы по полу для этой записи недоступны.")
 elif current_measurement and measurement.get("status") == "ok":

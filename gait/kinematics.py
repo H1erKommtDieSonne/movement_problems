@@ -24,20 +24,6 @@ def collect_points(result):
     return points
 
 
-def joint_angle(a, hinge, b):
-    a, b = a - hinge, b - hinge
-    value = np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=-1), (a*b).sum(axis=-1)))
-    value[(np.linalg.norm(a, axis=-1) < 1e-6) | (np.linalg.norm(b, axis=-1) < 1e-6)] = np.nan
-    return value
-
-
-def angle_samples(points):
-    shoulder, hip, knee, ankle, heel, toe = points[..., 2:].transpose(2, 0, 1, 3)
-    return np.stack((180 - joint_angle(shoulder, hip, knee),
-                     180 - joint_angle(hip, knee, ankle),
-                     joint_angle(knee, ankle, toe - heel + ankle)), axis=-1)
-
-
 def estimate_floor(feet, scale):
     points = feet.reshape(-1, 2)
     points = points[np.isfinite(points).all(axis=1)]
@@ -127,14 +113,14 @@ def foot_phases(points, fps, aspect, first_frame):
     return events
 
 
-def summarize_kinematics(samples, events):
+def summarize_kinematics(angles, events):
     joint_angles = []
     for index, side in enumerate(("left", "right")):
         for joint_index, joint in enumerate(JOINT_NAMES):
-            angles = samples[:, index, joint_index]
-            valid = angles[np.isfinite(angles)]
-            low, high = map(float, np.percentile(valid, [5, 95])) if len(valid) >= 20 else (None, None)
-            joint_angles.append({"joint": joint, "side": side, "frames": len(valid),
+            low = high = None
+            if angles:
+                low, high = (float(angles[key][index, joint_index]) for key in ("low", "high"))
+            joint_angles.append({"joint": joint, "side": side,
                                  "p05_deg": None if low is None else round(low, 1),
                                  "p95_deg": None if high is None else round(high, 1),
                                  "range_deg": None if low is None else round(high-low, 1)})
@@ -147,5 +133,6 @@ def summarize_kinematics(samples, events):
             key: round(float(np.median([e[key] for e in cycles])), 3) if len(cycles) >= 2 else None
             for key in metrics
         }})
-    return {"angles": joint_angles, "foot_contact": contact,
+    return {"angles": joint_angles, "angle_method": angles["method"] if angles else None,
+            "angle_directions": angles["directions"] if angles else 0, "foot_contact": contact,
             "foot_events": sorted(events, key=lambda event: event["heel_contact_s"])}

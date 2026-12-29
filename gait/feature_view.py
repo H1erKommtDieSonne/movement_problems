@@ -4,9 +4,9 @@ import streamlit as st
 FEATURE_NAMES = {
     "cadence_spm": "Каденс, шаг/мин",
     "median_step_time_s": "Медианное время шага, с",
-    "step_time_asymmetry_pct": "Временная асимметрия, %",
-    "left_knee_rom_deg": "Размах сгибания левого колена, °",
-    "right_knee_rom_deg": "Размах сгибания правого колена, °",
+    "step_asymmetry_pct": "Асимметрия времени шага, %",
+    "left_knee_range_deg": "Размах сгибания левого колена, °",
+    "right_knee_range_deg": "Размах сгибания правого колена, °",
 }
 SIDES = {"left": "Левая", "right": "Правая"}
 JOINTS = {"hip": "Тазобедренный", "knee": "Коленный", "ankle": "Голеностопный"}
@@ -39,12 +39,29 @@ def show_kinematics(data):
                 for row in data["foot_events"]
             ], hide_index=True)
     st.subheader("Углы суставов")
-    st.caption("Модельные углы. Для бедра показано отклонение между корпусом и бедром без знака, для голеностопа — угол между голенью и стопой. P05 и P95 — 5-й и 95-й процентили.")
+    st.caption("Сгибание со знаком плюс, разгибание бедра и подошвенное сгибание стопы с минусом. "
+               "P05 и P95 — 5-й и 95-й процентили. Это оценка по видео, а не точное измерение.")
+    if data.get("angle_method") == "model_3d":
+        st.warning("Съёмка не сбоку: углы грубо оценены 3D-моделью. Сравнивать их с боковыми видео нельзя.")
+    elif data.get("angle_directions") == 1:
+        st.warning("Есть проходы только в одну сторону. Ближняя к камере нога выглядит подвижнее, "
+                   "поэтому левую и правую сравнивать нельзя.")
     st.dataframe([
         {"Сустав": JOINTS[row["joint"]], "Сторона": SIDES[row["side"]],
          "P05, °": row["p05_deg"], "P95, °": row["p95_deg"], "Размах, °": row["range_deg"]}
         for row in data["angles"]
     ], hide_index=True)
+
+
+def show_asymmetry(features):
+    signed, margin = features.get("step_asymmetry_signed_pct"), features.get("step_asymmetry_margin_pct")
+    if signed is None or margin is None:
+        return
+    if abs(signed) <= margin:
+        st.info(f"Асимметрия шага {abs(signed):.1f}% при погрешности ±{margin:.1f}%: разница ног не доказана.")
+    else:
+        longer = "левой" if signed > 0 else "правой"
+        st.info(f"Шаг {longer} ногой дольше на {abs(signed):.1f}% (погрешность ±{margin:.1f}%).")
 
 
 def show_features(report):
@@ -53,6 +70,7 @@ def show_features(report):
         st.warning("Недостаточно пригодных шагов. Выберите другие интервалы или переснимите видео.")
     st.table([
         {"Признак": FEATURE_NAMES[name], "Значение": "—" if value is None else str(round(value, 2))}
-        for name, value in report["features"].items()
+        for name, value in report["features"].items() if name in FEATURE_NAMES
     ])
+    show_asymmetry(report["features"])
     show_kinematics(report.get("kinematics"))
